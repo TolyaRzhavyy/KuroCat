@@ -1,0 +1,199 @@
+diff --git a/src-tauri/src/input_lang.rs b/src-tauri/src/input_lang.rs
+new file mode 100644
+index 0000000..368feae
+--- /dev/null
++++ b/src-tauri/src/input_lang.rs
+@@ -0,0 +1,22 @@
++//! Reports whether the foreground window types in Russian.
++use std::time::Duration;
++use tauri::{AppHandle, Emitter};
++use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
++use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
++
++const LANG_RUSSIAN: usize = 0x19;
++
++pub fn watch(app: AppHandle) {
++    std::thread::spawn(move || loop {
++        let layout = unsafe {
++            let thread = GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut());
++            GetKeyboardLayout(thread) as usize
++        };
++        // 0 means unknown (e.g. some console windows): keep the last state.
++        // Sent every time so that a late or reloaded webview catches up.
++        if layout != 0 {
++            let _ = app.emit("kuro-input-russian", (layout & 0x3ff) == LANG_RUSSIAN);
++        }
++        std::thread::sleep(Duration::from_millis(300));
++    });
++}
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index ea6cc58..58f0a99 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -13,6 +13,8 @@ mod game_detect;
+ mod gamepad;
+ mod handover_stage;
+ mod i18n;
++#[cfg(windows)]
++mod input_lang;
+ mod input_hook;
+ mod linux_webview;
+ #[cfg(any(target_os = "macos", test))]
+@@ -14122,6 +14124,8 @@ pub fn run() {
+             input_hook::set_hud_hotkey(&s.hud_hotkey);
+             tray::remember_visible_hud_mode(&s.desktop_hud_mode);
+             input_hook::start_global_hooks(handle.clone());
++            #[cfg(windows)]
++            input_lang::watch(handle.clone());
+             privacy::start_password_privacy_watcher(
+                 handle.clone(),
+                 settings_for_setup.clone(),
+diff --git a/src/catEngine3d.ts b/src/catEngine3d.ts
+index 384a15b..a05d598 100644
+--- a/src/catEngine3d.ts
++++ b/src/catEngine3d.ts
+@@ -1,3 +1,4 @@
++import { isRussianInput, setRussianInput } from './keyboardLayout';
+ import * as THREE from 'three';
+ import {
+   isNonCatBreedId,
+@@ -1470,6 +1471,7 @@ function createNoopDesk3D(): KeyboardAndMouse3D {
+     press(): void {},
+   };
+   const stub = {
++    refreshLegends(): void {},
+     boardGroup,
+     mouseGroup,
+     deskGroup,
+@@ -6794,6 +6796,17 @@ export class KuroCatEngine3D {
+     this.tailTap.keyId = null;
+   }
+ 
++  public setKeyboardRussian(russian: boolean): void {
++    if (russian === isRussianInput()) return;
++    setRussianInput(russian);
++    this.desk.refreshLegends();
++    this.syncDeskFloorShadows();
++    this.paws.L.keyId = null;
++    this.paws.R.keyId = null;
++    this.tailTap.keyId = null;
++    this.wakeRendering();
++  }
++
+   public setTrackpad(enabled: boolean): void {
+     this.desk.setTrackpad(enabled);
+     this.lastCamKey = '';
+diff --git a/src/keyboard3d.ts b/src/keyboard3d.ts
+index ee029e8..bbd7ace 100644
+--- a/src/keyboard3d.ts
++++ b/src/keyboard3d.ts
+@@ -15,6 +15,8 @@ import {
+   resolveKeyByVk,
+   type KeyboardLayoutId,
+   type KeySpec,
++  keyLegend,
++  isRussianInput,
+ } from './keyboardLayout';
+ import type { KeyboardOrientation } from './tailKeyTypes';
+ export { GAMEPAD_BTN, type GamepadInputState } from './gamepadTypes';
+@@ -304,7 +306,7 @@ function getKeycapAtlas(
+   rotated180: boolean,
+   white: boolean,
+ ): KeyAtlasData {
+-  const cacheKey = `${layoutId}|${rotated180 ? 1 : 0}|${white ? 1 : 0}`;
++  const cacheKey = `${layoutId}|${rotated180 ? 1 : 0}|${white ? 1 : 0}|${isRussianInput() ? 'ru' : 'en'}`;
+   const cached = keyAtlasCache.get(cacheKey);
+   if (cached) return cached;
+ 
+@@ -326,7 +328,7 @@ function getKeycapAtlas(
+   for (const spec of keys) {
+     const accent: 'base' | 'mod' | 'orange' =
+       spec.accent === 'orange' ? 'orange' : spec.accent === 'mod' ? 'mod' : 'base';
+-    const label = spec.id === 'space' ? '' : spec.id === 'esc' ? 'Esc' : spec.label;
++    const label = spec.id === 'space' ? '' : spec.id === 'esc' ? 'Esc' : keyLegend(spec);
+     const tk = layoutId === 'macbook' ? spec.id : `${label}|${accent}`;
+     if (!seen.has(tk)) {
+       seen.add(tk);
+@@ -2233,6 +2235,12 @@ export class KeyboardAndMouse3D {
+     this.padDots.instanceMatrix.needsUpdate = true;
+   }
+ 
++  private russianLegends = false;
++
++  public refreshLegends(): void {
++    this.rebuildBoard(this.layoutId, this.orientation, this.whiteKeyboard);
++  }
++
+   public rebuildBoard(layoutId: KeyboardLayoutId, orientation: KeyboardOrientation, white = false): void {
+     white = white && layoutId === 'macbook';
+     // Skip redundant rebuild if nothing changed and meshes already exist
+@@ -2240,13 +2248,15 @@ export class KeyboardAndMouse3D {
+       this.sideInstanced &&
+       this.layoutId === layoutId &&
+       this.orientation === orientation &&
+-      this.whiteKeyboard === white
++      this.whiteKeyboard === white &&
++      this.russianLegends === isRussianInput()
+     ) {
+       return;
+     }
+ 
+     const orientationChanged = Boolean(this.sideInstanced) && this.orientation !== orientation;
+     this.whiteKeyboard = white;
++    this.russianLegends = isRussianInput();
+     const finish = macbookFinishes[white ? 'white' : 'black'];
+     this.macSideColor.set(white ? finish.side : '#18191c');
+     this.layoutId = layoutId;
+@@ -2400,7 +2410,7 @@ export class KeyboardAndMouse3D {
+               : this.sideColorBase,
+       );
+ 
+-      const legendText = spec.id === 'space' ? '' : spec.id === 'esc' ? 'Esc' : spec.label;
++      const legendText = spec.id === 'space' ? '' : spec.id === 'esc' ? 'Esc' : keyLegend(spec);
+       const rect = atlas.rects.get(mac ? spec.id : `${legendText}|${accent}`) ?? [0, 0, 0.1, 0.1];
+       uvRects[i * 4] = rect[0];
+       uvRects[i * 4 + 1] = rect[1];
+diff --git a/src/keyboardLayout.ts b/src/keyboardLayout.ts
+index 6f15604..b2a0681 100644
+--- a/src/keyboardLayout.ts
++++ b/src/keyboardLayout.ts
+@@ -477,3 +477,24 @@ export function formatBubbleForVk(vk: number, spec: KeySpec | null, layoutId: Ke
+   }
+   return spec?.bubble || aliasBubble || (vk === VK_NUMPAD_ENTER ? 'Num↵' : '');
+ }
++
++// ЙЦУКЕН legends shown while the Windows input language is Russian.
++const RU_LEGENDS: Record<string, string> = {
++  q: 'Й', w: 'Ц', e: 'У', r: 'К', t: 'Е', y: 'Н', u: 'Г', i: 'Ш', o: 'Щ', p: 'З', lb: 'Х', rb: 'Ъ',
++  a: 'Ф', s: 'Ы', d: 'В', f: 'А', g: 'П', h: 'Р', j: 'О', k: 'Л', l: 'Д', semi: 'Ж', quote: 'Э',
++  z: 'Я', x: 'Ч', c: 'С', v: 'М', b: 'И', n: 'Т', m: 'Ь', comma: 'Б', dot: 'Ю', slash: '.',
++};
++
++let russianInput = false;
++
++export function setRussianInput(value: boolean): void {
++  russianInput = value;
++}
++
++export function isRussianInput(): boolean {
++  return russianInput;
++}
++
++export function keyLegend(spec: KeySpec, fallback: string = spec.label): string {
++  return (russianInput && RU_LEGENDS[spec.id]) || fallback;
++}
+diff --git a/src/main.ts b/src/main.ts
+index 172c798..6ce1b2c 100644
+--- a/src/main.ts
++++ b/src/main.ts
+@@ -10648,6 +10648,10 @@ async function bootstrap(): Promise<void> {
+   }
+   };
+ 
++  await listen<boolean>('kuro-input-russian', (ev) => {
++    engine3d?.setKeyboardRussian(ev.payload);
++  });
++
+   await listen<AppSettings>('kuro-settings', (ev) => {
+     const prevLock = lastKnownLockState;
+     const prevRenderMode = settings.renderMode;
