@@ -191,11 +191,21 @@ index ee029e8..c80f905 100644
        uvRects[i * 4] = rect[0];
        uvRects[i * 4 + 1] = rect[1];
 diff --git a/src/keyboardLayout.ts b/src/keyboardLayout.ts
-index 6f15604..219a3ab 100644
+index 6f15604..50ef0a3 100644
 --- a/src/keyboardLayout.ts
 +++ b/src/keyboardLayout.ts
-@@ -477,3 +477,42 @@ export function formatBubbleForVk(vk: number, spec: KeySpec | null, layoutId: Ke
+@@ -475,5 +475,52 @@ export function formatBubbleForVk(vk: number, spec: KeySpec | null, layoutId: Ke
+     if (vk === 0xa3 && spec?.id === 'ralt') return 'Ctrl';
+     if (aliasBubble) return aliasBubble;
    }
++  // Floating bubbles follow the input language too. Numpad keys (0x60-0x6f) keep their symbols.
++  if (inputLang !== 'en') {
++    if (vk === 0xc0) return inputLang === 'ru' ? 'Ё' : "'";
++    if (spec && (vk < 0x60 || vk > 0x6f)) {
++      const legend = keyLegend(spec, '');
++      if (legend) return legend;
++    }
++  }
    return spec?.bubble || aliasBubble || (vk === VK_NUMPAD_ENTER ? 'Num↵' : '');
  }
 +
